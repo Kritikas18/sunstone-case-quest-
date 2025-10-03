@@ -1,0 +1,980 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Patanjali Wellness Hub</title>
+    <!-- Load Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, query, orderBy, onSnapshot, addDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore-lite.js";
+        
+        // --- Global Firebase and App Variables (MANDATORY) ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'patanjali-default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth, userId = null;
+        let isAuthReady = false;
+
+        // Set Firebase logging level to Debug
+        setLogLevel('Debug');
+
+        // --- Utility for Gemini API Calls with Exponential Backoff (Kept for structure, but not used by Chatbot/Expert) ---
+        const fetchWithBackoff = async (url, options, maxRetries = 5) => {
+            const apiKey = ""; // API Key is provided by Canvas runtime if empty
+            const fullUrl = `${url}?key=${apiKey}`;
+            
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    const response = await fetch(fullUrl, options);
+                    if (response.ok) {
+                        return await response.json();
+                    }
+                    if (response.status === 429 && i < maxRetries - 1) { // 429: Too Many Requests
+                        const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        continue;
+                    }
+                    // Throw for other errors (including final 429)
+                    const errorJson = await response.json();
+                    throw new Error(`API failed: ${response.status} - ${JSON.stringify(errorJson)}`);
+
+                } catch (error) {
+                    if (i === maxRetries - 1) {
+                        console.error("Fetch failed after multiple retries:", error);
+                        throw error;
+                    }
+                    // Backoff logic is handled above
+                }
+            }
+        };
+
+        // --- Firebase Initialization and Authentication ---
+        const initializeFirebase = async () => {
+            if (!firebaseConfig) {
+                console.error("Firebase config not available. Community feed disabled.");
+                isAuthReady = true;
+                return;
+            }
+
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // Handle authentication
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                } else {
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                        userId = auth.currentUser?.uid || crypto.randomUUID();
+                    } catch (error) {
+                        console.error("Firebase Auth Error:", error);
+                        userId = crypto.randomUUID();
+                    }
+                }
+                isAuthReady = true;
+                setupCommunityFeedListener();
+            });
+        };
+        
+        // --- Firestore Operations for Community Feed (Public Data) ---
+
+        const getPostsCollectionRef = () => {
+            if (!db || !userId) return null;
+            // Public data collection path: /artifacts/{appId}/public/data/patanjali_community_posts
+            const collectionPath = `artifacts/${appId}/public/data/patanjali_community_posts`;
+            return collection(db, collectionPath);
+        };
+
+        const setupCommunityFeedListener = () => {
+            if (!isAuthReady || !db || !userId) return;
+
+            const postsRef = getPostsCollectionRef();
+            if (!postsRef) return;
+            
+            const q = query(postsRef);
+
+            onSnapshot(q, (snapshot) => {
+                const postsContainer = document.getElementById('community-posts');
+                postsContainer.innerHTML = '';
+                
+                let posts = [];
+                snapshot.forEach(doc => {
+                    posts.push({ id: doc.id, ...doc.data() });
+                });
+
+                // Sort in memory (mandatory): latest first
+                posts.sort((a, b) => (b.timestamp?.toMillis() || 0) - (a.timestamp?.toMillis() || 0));
+
+
+                if (posts.length === 0) {
+                    postsContainer.innerHTML = '<p class="text-center text-gray-500 py-4">No posts yet. Be the first!</p>';
+                    return;
+                }
+
+                posts.forEach(post => {
+                    const postElement = document.createElement('div');
+                    postElement.className = 'p-4 bg-white/50 backdrop-blur-sm rounded-xl shadow-lg mb-4 border border-green-200';
+                    const date = post.timestamp ? new Date(post.timestamp.seconds * 1000).toLocaleDateString() : 'N/A';
+                    
+                    postElement.innerHTML = `
+                        <div class="flex items-center mb-2">
+                            <span class="text-green-600 font-bold mr-2">@User-${post.authorId.substring(0, 4)}</span>
+                            <span class="text-sm text-gray-500">${date}</span>
+                        </div>
+                        <p class="text-gray-800">${post.content}</p>
+                    `;
+                    postsContainer.appendChild(postElement);
+                });
+            }, (error) => {
+                console.error("Error listening to community feed: ", error);
+            });
+        };
+
+        const handlePostSubmit = async (event) => {
+            event.preventDefault();
+            const postContent = document.getElementById('post-input').value.trim();
+            
+            if (!isAuthReady || !db || !userId) {
+                showSimpleModal('Error', 'Cannot post: Authentication not ready or Firebase not initialized.');
+                return;
+            }
+
+            if (!postContent) {
+                showSimpleModal('Validation', 'Please write something before posting.');
+                return;
+            }
+
+            try {
+                const postsRef = getPostsCollectionRef();
+                await addDoc(postsRef, {
+                    content: postContent,
+                    authorId: userId,
+                    timestamp: serverTimestamp(),
+                });
+                document.getElementById('post-input').value = '';
+            } catch (error) {
+                console.error("Error adding document: ", error);
+                showSimpleModal('Post Error', 'Failed to submit post. Check console for details.');
+            }
+        };
+
+        // --- UI Functions for Simple Alert Modal ---
+        const showSimpleModal = (title, message) => {
+            document.getElementById('alert-modal-title').textContent = title;
+            document.getElementById('alert-modal-message').textContent = message;
+            document.getElementById('alert-modal').classList.remove('hidden');
+        };
+
+        const closeSimpleModal = () => {
+            document.getElementById('alert-modal').classList.add('hidden');
+        };
+        
+        // --- UI Functions for Article Modal ---
+        const showArticleModal = () => {
+            document.getElementById('article-modal').classList.remove('hidden');
+        };
+
+        // --- UI Functions for Dynamic Interactive Modal ---
+        const showInteractiveModal = (type, title) => {
+            document.getElementById('interactive-modal-title').textContent = title;
+            
+            // Hide all content containers first
+            document.getElementById('chatbot-content').classList.add('hidden');
+            document.getElementById('expert-content').classList.add('hidden');
+            document.getElementById('quiz-content').classList.add('hidden');
+
+            if (type === 'chatbot') {
+                document.getElementById('chatbot-content').classList.remove('hidden');
+                initChatbot();
+            } else if (type === 'expert') {
+                document.getElementById('expert-content').classList.remove('hidden');
+                initExpertChat();
+            } else if (type === 'quiz') {
+                document.getElementById('quiz-content').classList.remove('hidden');
+                initQuiz();
+            }
+            
+            document.getElementById('interactive-modal').classList.remove('hidden');
+        };
+
+        const hideInteractiveModal = () => {
+            document.getElementById('interactive-modal').classList.add('hidden');
+            // Reset chat/quiz state if needed
+            document.getElementById('chatbot-messages').innerHTML = '';
+            document.getElementById('expert-messages').innerHTML = '';
+            
+            // Reset quiz steps
+            document.getElementById('quiz-step-1').classList.add('hidden');
+            document.getElementById('quiz-step-2').classList.add('hidden');
+            document.getElementById('quiz-step-3').classList.add('hidden');
+            document.getElementById('quiz-result').classList.add('hidden');
+
+            quizState.answers = {};
+            quizState.currentStep = 1;
+        };
+
+        // --- 1. Chatbot Implementation (Uses distinct fixed loop reply) ---
+        const initChatbot = () => {
+            const messages = document.getElementById('chatbot-messages');
+            messages.innerHTML = `
+                <div class="flex justify-start mb-4">
+                    <div class="bg-green-100 p-3 rounded-xl max-w-xs md:max-w-md">
+                        <p class="text-sm text-green-800">Hi! I am the Patanjali Wellness Bot. I can help you with general questions about Ayurveda and our products. How can I assist you today?</p>
+                    </div>
+                </div>
+            `;
+            document.getElementById('chatbot-input').value = '';
+            document.getElementById('chatbot-form').onsubmit = handleChatbotSubmit;
+        };
+
+        const handleChatbotSubmit = async (event) => {
+            event.preventDefault();
+            const inputField = document.getElementById('chatbot-input');
+            const userMessage = inputField.value.trim();
+            inputField.value = '';
+
+            if (!userMessage) return;
+
+            const messagesContainer = document.getElementById('chatbot-messages');
+            const sendButton = document.getElementById('chatbot-send-btn');
+            
+            // 1. Display User Message
+            messagesContainer.innerHTML += `
+                <div class="flex justify-end mb-4">
+                    <div class="bg-blue-500 text-white p-3 rounded-xl max-w-xs md:max-w-md">
+                        <p class="text-sm">${userMessage}</p>
+                    </div>
+                </div>
+            `;
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+
+            // 2. Display Fixed Loop Reply (Distinct message)
+            const botResponseText = "Yes! We are 100% safe and tested. Our products are made from natural ingredients and follow strict quality standards to ensure your safety and satisfaction. Feel free to ask if you have more questions!";
+
+            messagesContainer.innerHTML += `
+                <div class="flex justify-start mb-4">
+                    <div class="bg-green-100 p-3 rounded-xl max-w-xs md:max-w-md">
+                        <p class="text-sm text-green-800 ">${botResponseText}</p>
+                    </div>
+                </div>
+            `;
+            
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        };
+
+
+        // --- 2. Expert Advice Implementation (Uses distinct fixed loop reply) ---
+        const initExpertChat = () => {
+            const messages = document.getElementById('expert-messages');
+            messages.innerHTML = `
+                <div class="flex justify-start mb-4">
+                    <div class="bg-green-100 p-3 rounded-xl max-w-xs md:max-w-md">
+                        <p class="text-sm text-green-800">Hello! I'm your dedicated Ayurvedic expert. Please tell me about your health concern or wellness goal, and I'll prepare a personalized, in-depth recommendation for you. </p>
+                    </div>
+                </div>
+            `;
+            document.getElementById('expert-input').value = '';
+            document.getElementById('expert-form').onsubmit = handleExpertSubmit;
+        };
+
+        const handleExpertSubmit = (event) => {
+            event.preventDefault();
+            const inputField = document.getElementById('expert-input');
+            const userProblem = inputField.value.trim();
+            inputField.value = '';
+
+            if (!userProblem) return;
+
+            const messagesContainer = document.getElementById('expert-messages');
+            
+            // 1. Display User Message
+            messagesContainer.innerHTML += `
+                <div class="flex justify-end mb-4">
+                    <div class="bg-blue-500 text-white p-3 rounded-xl max-w-xs md:max-w-md">
+                        <p class="text-sm">${userProblem}</p>
+                    </div>
+                </div>
+            `;
+            
+            // 2. Display Fixed Loop Reply (Distinct message)
+            const expertResponseText = "Your detailed health request has been sent to our Ayurvedic specialist. Please allow up to 48 hours for a personalized analysis and recommendation. Thank you for your patience. We are committed to your wellness journey.";
+
+            messagesContainer.innerHTML += `
+                <div class="flex justify-start mb-4">
+                    <div class="bg-yellow-100 p-3 rounded-xl max-w-xs md:max-w-md">
+                        <p class="text-sm text-yellow-800 ">${expertResponseText}</p>
+                    </div>
+                </div>
+            `;
+
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+            
+            // Disable input after the first expert interaction
+            inputField.disabled = true;
+            document.getElementById('expert-send-btn').disabled = true;
+        };
+
+
+        // --- 3. Quiz Implementation (Hardcoded Recommendation with specific image) ---
+        const quizState = {
+            currentStep: 1,
+            answers: {},
+            questions: [
+                {
+                    key: 'diet', 
+                    prompt: "Question 1/3: Describe your typical diet. Is it (A) mostly light, fresh, and warm (Vata), (B) heavy, rich, and oily (Pitta), or (C) diverse, spicy, and stimulating (Kapha)?",
+                },
+                {
+                    key: 'energy', 
+                    prompt: "Question 2/3: How would you describe your energy and physical structure? Are you (A) thin, quick-moving, and often cold (Vata), (B) strong, focused, and prone to heat (Pitta), or (C) large, steady, and often calm (Kapha)?",
+                },
+                {
+                    key: 'sleep', 
+                    prompt: "Question 3/3: How is your sleep pattern? Is it (A) light, often interrupted, and sometimes anxious (Vata), (B) deep, moderate, and easily managed (Pitta), or (C) long, heavy, and sometimes slow to start (Kapha)?",
+                }
+            ]
+        };
+
+        const initQuiz = () => {
+            // Hide all steps first
+            document.getElementById('quiz-step-1').classList.add('hidden');
+            document.getElementById('quiz-step-2').classList.add('hidden');
+            document.getElementById('quiz-step-3').classList.add('hidden');
+            document.getElementById('quiz-result').classList.add('hidden');
+            
+            // Set initial state
+            quizState.currentStep = 1;
+            quizState.answers = {};
+            
+            // Show first question
+            document.getElementById('quiz-question-1').textContent = quizState.questions[0].prompt;
+            document.getElementById('quiz-step-1').classList.remove('hidden');
+        };
+
+        const goToNextStep = (answerKey) => {
+            if (quizState.currentStep > 0 && quizState.currentStep <= quizState.questions.length) {
+                const currentQuestion = quizState.questions[quizState.currentStep - 1];
+                quizState.answers[currentQuestion.key] = answerKey;
+            }
+
+            // Hide current step
+            document.getElementById(`quiz-step-${quizState.currentStep}`).classList.add('hidden');
+            
+            quizState.currentStep++;
+
+            if (quizState.currentStep <= quizState.questions.length) {
+                // Show next question
+                const nextQuestion = quizState.questions[quizState.currentStep - 1];
+                document.getElementById(`quiz-question-${quizState.currentStep}`).textContent = nextQuestion.prompt;
+                document.getElementById(`quiz-step-${quizState.currentStep}`).classList.remove('hidden');
+            } else {
+                // All questions answered, show result loader
+                showQuizResultLoader();
+                // We run the recommendation logic without the API
+                setTimeout(generateQuizRecommendation, 1500); // Simulate processing time
+            }
+        };
+
+        const showQuizResultLoader = () => {
+            const resultDiv = document.getElementById('quiz-result');
+            resultDiv.classList.remove('hidden');
+            resultDiv.innerHTML = `
+                <div class="text-center py-12">
+                    <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-green-500 mx-auto mb-4"></div>
+                    <p class="text-lg text-green-700 font-semibold">Analyzing your profile...</p>
+                    <p class="text-gray-500">Preparing your personalized Patanjali oil recommendation.</p>
+                </div>
+            `;
+        };
+        
+        const generateQuizRecommendation = () => {
+            const resultDiv = document.getElementById('quiz-result');
+
+            // 1. Dosha determination based on simple majority (A=Vata, B=Pitta, C=Kapha)
+            let vataCount = 0;
+            let pittaCount = 0;
+            let kaphaCount = 0;
+            
+            const answers = quizState.answers;
+            
+            // Tally the answers based on the text keys defined in goToNextStep
+            for (const key in answers) {
+                const answer = answers[key].toLowerCase();
+                if (answer.includes('vata')) vataCount++;
+                else if (answer.includes('pitta')) pittaCount++;
+                else if (answer.includes('kapha')) kaphaCount++;
+            }
+            
+            const counts = [
+                // Vata: Needs warming, grounding, moistening
+                { dosha: 'Vata', count: vataCount, oil: "Patanjali Almond Oil ", recommendation: "Based on your responses, we recommend a warming and grounding oil to stabilize your light and active tendencies." }, 
+                // Pitta: Needs cooling, soothing
+                { dosha: 'Pitta', count: pittaCount, oil: "Patanjali Coconut Oil ", recommendation: "Based on your responses, we recommend a cooling and soothing oil to calm your internal fire and sharp energy." }, 
+                // Kapha: Needs stimulating, lightness, warming
+                { dosha: 'Kapha', count: kaphaCount, oil: "Patanjali Mustard Oil ", recommendation: "Based on your responses, we recommend a stimulating and light oil to invigorate your steady and heavy tendencies." }, 
+            ];
+            
+            // Find the dominant Dosha's recommendation
+            counts.sort((a, b) => b.count - a.count);
+            const dominantDoshaData = counts[0];
+            const oilName = dominantDoshaData.oil;
+            const recommendation = dominantDoshaData.recommendation;
+            
+            // Image URL requested by the user
+            const image = 'WhatsApp Image 2025-10-04 at 02.20.01_64ce439e.jpg';
+            // Fallback image in case the specific link doesn't load
+            const imageFallback = 'https://placehold.co/200x200/4CAF50/FFFFFF?text=Patanjali+Oil';
+
+
+            // 2. Render the simplified result
+            let html = `
+                <h3 class="text-3xl font-extrabold text-green-700 mb-6">Your Personalized Oil Recommendation</h3>
+                <div class="bg-white p-6 rounded-xl shadow-xl border border-green-200 mt-8">
+                    <p class="text-xl font-semibold text-gray-700 mb-4">${recommendation}</p>
+                    <img src="${image}" onerror="this.onerror=null;this.src='${imageFallback}';" alt="${oilName} recommendation" class="w-48 h-48 mx-auto rounded-xl shadow-md border border-green-300 mb-6 object-cover">
+                    <p class="text-2xl font-bold text-green-800 mb-6">${oilName}</p>
+                    <button onclick="hideInteractiveModal()" class="mt-4 bg-green-600 text-white px-6 py-3 rounded-lg hover:bg-green-700 font-semibold">
+                        Back to Hub
+                    </button>
+                    
+                </div>
+            `;
+            
+            resultDiv.innerHTML = html;
+        };
+        
+        // --- Product Carousel Logic (Remains unchanged) ---
+        const initCarousel = () => {
+            const track = document.getElementById('carousel-track');
+            const items = track.querySelectorAll('.carousel-item');
+            const prevButton = document.getElementById('carousel-prev');
+            const nextButton = document.getElementById('carousel-next');
+            let currentIndex = 0;
+            const itemWidth = items[0]?.offsetWidth; // Use optional chaining for safety
+
+            const updateCarousel = () => {
+                const itemOffset = (items[0]?.offsetWidth || 0) + 24; // Item width + margin-right (1.5rem = 24px)
+                if (track) {
+                    track.style.transform = `translateX(-${currentIndex * itemOffset}px)`;
+                }
+                if (prevButton) prevButton.classList.toggle('opacity-50', currentIndex === 0);
+                // Assume 3 items are visible on desktop/large screens
+                if (nextButton) nextButton.classList.toggle('opacity-50', currentIndex >= items.length - 3); 
+            };
+
+            if (prevButton) {
+                prevButton.addEventListener('click', () => {
+                    if (currentIndex > 0) {
+                        currentIndex--;
+                        updateCarousel();
+                    }
+                });
+            }
+
+            if (nextButton) {
+                nextButton.addEventListener('click', () => {
+                    if (currentIndex < items.length - 3) {
+                        currentIndex++;
+                        updateCarousel();
+                    }
+                });
+            }
+
+            const handleResize = () => {
+                if (items.length > 0 && track) {
+                    track.style.transition = 'none'; 
+                    const itemOffset = items[0].offsetWidth + 24;
+                    track.style.transform = `translateX(-${currentIndex * itemOffset}px)`;
+                    setTimeout(() => {
+                        track.style.transition = 'transform 0.5s ease-in-out'; 
+                    }, 100);
+                }
+            };
+
+            window.addEventListener('resize', handleResize);
+            if (items.length > 0) updateCarousel(); // Initial setup
+        };
+
+        // --- Main execution ---
+        window.addEventListener('load', () => {
+            // Attach event listeners
+            document.getElementById('post-form')?.addEventListener('submit', handlePostSubmit);
+            document.getElementById('alert-modal-close-btn')?.addEventListener('click', closeSimpleModal);
+            document.getElementById('interactive-modal-close-btn')?.addEventListener('click', hideInteractiveModal);
+            
+            // Wire up Quiz Buttons
+            document.querySelectorAll('.quiz-answer-btn').forEach(btn => {
+                btn.addEventListener('click', (e) => goToNextStep(e.target.dataset.answer));
+            });
+
+            // Init Firebase and carousel
+            initializeFirebase();
+            setTimeout(initCarousel, 500); 
+        });
+
+        // Expose functions to global scope for HTML event handlers
+        window.showSimpleModal = showSimpleModal;
+        window.closeSimpleModal = closeSimpleModal;
+        window.showInteractiveModal = showInteractiveModal;
+        window.hideInteractiveModal = hideInteractiveModal;
+        window.showArticleModal = showArticleModal;
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        
+        :root {
+            --patanjali-green: #4CAF50;
+            --patanjali-gold: #FFC107;
+        }
+
+        .patanjali-logo-text {
+            font-family: 'Inter', sans-serif;
+            font-size: 4rem; 
+            line-height: 1;
+            background: -webkit-linear-gradient(45deg, var(--patanjali-green), var(--patanjali-gold));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            font-weight: 900;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.1);
+        }
+
+        @media (min-width: 768px) {
+            .patanjali-logo-text {
+                font-size: 6rem;
+            }
+        }
+        
+        /* Carousel Track Styling */
+        #carousel-track {
+            display: flex;
+            transition: transform 0.5s ease-in-out;
+        }
+
+        .carousel-container {
+            overflow: hidden;
+            position: relative;
+        }
+
+        .carousel-item {
+            flex-shrink: 0;
+            margin-right: 1.5rem; /* Space between items */
+        }
+        
+        /* Ensure cursor is active */
+        button, a, .interactive-icon, .cursor-pointer {
+            cursor: pointer;
+            transition: all 0.2s ease-in-out;
+        }
+        
+        .interactive-icon:hover {
+            transform: scale(1.1);
+            color: #4CAF50;
+        }
+
+        .btn-primary:hover, .quiz-answer-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 6px -1px rgba(76, 175, 80, 0.3), 0 2px 4px -2px rgba(76, 175, 80, 0.3);
+        }
+        
+        /* New custom style for the Plus animation in Taskbar */
+        .taskbar-plus-icon {
+            display: inline-block;
+            transition: transform 0.3s ease-in-out;
+        }
+        .interactive-icon:hover .taskbar-plus-icon {
+            transform: rotate(90deg);
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7fdee; 
+        }
+    </style>
+</head>
+<body class="min-h-screen antialiased">
+
+    <!-- 1. Custom Alert Modal UI (Used instead of alert/confirm) -->
+    <div id="alert-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
+        <div class="bg-white p-6 rounded-xl shadow-2xl max-w-sm w-full">
+            <h3 id="alert-modal-title" class="text-xl font-bold mb-4 text-green-700">Modal Title</h3>
+            <p id="alert-modal-message" class="text-gray-700 mb-6">Modal Message</p>
+            <button id="alert-modal-close-btn" onclick="closeSimpleModal()" class="w-full btn-primary bg-green-500 text-white p-3 rounded-lg font-semibold">
+                Close
+            </button>
+        </div>
+    </div>
+    
+    <!-- 2. Daily Wellness Article Modal -->
+    <div id="article-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-70 p-4">
+        <!-- Responsive modal container: max-w-2xl on desktop, full width on mobile, max height 90vh -->
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl h-auto max-h-[90vh] flex flex-col">
+            <!-- Header -->
+            <div class="flex justify-between items-center p-4 border-b border-green-100 bg-green-50 rounded-t-xl">
+                <h3 id="article-modal-title" class="text-2xl font-bold text-green-700">Daily Wellness Insight</h3>
+                <button onclick="document.getElementById('article-modal').classList.add('hidden')" class="text-gray-500 hover:text-red-500 text-3xl font-light leading-none">&times;</button>
+            </div>
+
+            <!-- Content -->
+            <div class="p-6 overflow-y-auto">
+                <h4 class="text-xl font-bold text-green-800 mb-3">The Power of Turmeric (Haldi)</h4>
+                
+                <!-- UPDATED IMAGE URL FOR TURMERIC -->
+                <img src="https://mdafnb.com/wp-content/uploads/2020/07/haldipowder.jpg" 
+                     onerror="this.onerror=null;this.src='https://placehold.co/600x300/F4FBEB/4CAF50?text=Turmeric+Image+Failed';" 
+                     alt="Patanjali Haldi Powder" 
+                     class="w-full h-40 object-cover rounded-lg mb-4">
+                
+                <p class="text-gray-700 mb-4">In Ayurveda, Turmeric (Curcuma longa) is known as Haridra, and is revered as a medicine, spice, and pigment. It is a powerful **pitta** and **kapha** balancer, but should be used sparingly by those with a high **Vata** constitution.</p>
+                
+                <h5 class="font-semibold text-lg text-green-700 mb-2">Key Benefits:</h5>
+                <ul class="list-disc list-inside space-y-1 text-gray-700 ml-4 mb-4">
+                    <li>Digestive Aid (Agni): Stimulates the digestive fire, helping to break down heavy meals.</li>
+                    <li>Anti-inflammatory: The compound Curcumin is famous for reducing systemic inflammation.</li>
+                    <li>Blood Purification: Traditionally used to cleanse the blood and support liver function.</li>
+                    <li>Immunity Booster: Helps strengthen the body's natural defense mechanisms.</li>
+                </ul>
+
+                <h5 class="font-semibold text-lg text-green-700 mb-2">Patanjali Recommendation:</h5>
+                <p class="text-gray-700">We recommend Patanjali's Divya Haridra Khand, an Ayurvedic preparation specifically designed to deliver the powerful benefits of turmeric alongside other supportive herbs. It is excellent for skin health and managing allergic reactions.</p>
+            </div>
+
+            <div class="p-4 border-t border-green-100">
+                <button onclick="document.getElementById('article-modal').classList.add('hidden')" class="w-full btn-primary bg-green-500 text-white p-3 rounded-lg font-semibold">
+                    Back to Wellness Hub
+                </button>
+            </div>
+        </div>
+    </div>
+
+
+    <!-- 3. Interactive Modal UI (For Chatbot, Expert, and Quiz) -->
+    <div id="interactive-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-70 p-4">
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-4xl h-[90vh] flex flex-col">
+            <!-- Header -->
+            <div class="flex justify-between items-center p-4 border-b border-green-100 bg-green-50 rounded-t-xl">
+                <h3 id="interactive-modal-title" class="text-2xl font-bold text-green-700">Interactive Hub</h3>
+                <button id="interactive-modal-close-btn" onclick="hideInteractiveModal()" class="text-gray-500 hover:text-red-500 text-3xl font-light leading-none">&times;</button>
+            </div>
+
+            <!-- Content Container -->
+            <div class="flex-grow overflow-y-auto p-6 space-y-8">
+            
+                <!-- Chatbot Content -->
+                <div id="chatbot-content" class="hidden h-full flex flex-col justify-between">
+                    <div id="chatbot-messages" class="flex-grow overflow-y-auto p-2 mb-4 space-y-4">
+                        <!-- Messages populate here -->
+                    </div>
+                    <form id="chatbot-form" class="flex items-center">
+                        <input id="chatbot-input" type="text" class="flex-grow p-3 rounded-l-lg border border-gray-300 focus:ring-green-500 focus:border-green-500" placeholder="Ask a question about Patanjali or Ayurveda...">
+                        <button id="chatbot-send-btn" type="submit" class="btn-primary bg-green-600 text-white p-3 rounded-r-lg font-semibold hover:bg-green-700">Send</button>
+                    </form>
+                </div>
+
+                <!-- Expert Advice Content (Fixed Reply) -->
+                <div id="expert-content" class="hidden h-full flex flex-col justify-between">
+                    <div id="expert-messages" class="flex-grow overflow-y-auto p-2 mb-4 space-y-4">
+                        <!-- Messages populate here -->
+                    </div>
+                    <form id="expert-form" class="flex items-center">
+                        <input id="expert-input" type="text" class="flex-grow p-3 rounded-l-lg border border-gray-300 focus:ring-green-500 focus:border-green-500" placeholder="Describe your health problem...">
+                        <button id="expert-send-btn" type="submit" class="btn-primary bg-green-600 text-white p-3 rounded-r-lg font-semibold hover:bg-green-700">Submit Problem</button>
+                    </form>
+                </div>
+                
+                <!-- Quiz Content -->
+                <div id="quiz-content" class="hidden text-center max-w-3xl mx-auto">
+                    
+                    <!-- Quiz Step 1 (Question 1) -->
+                    <div id="quiz-step-1" class="hidden">
+                        <p id="quiz-question-1" class="text-2xl font-semibold text-green-800 mb-8"></p>
+                        <div class="space-y-4">
+                            <button data-answer="light and warm (Vata)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (A) Mostly light, fresh, and warm
+                            </button>
+                            <button data-answer="heavy and oily (Pitta)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (B) Heavy, rich, and oily
+                            </button>
+                            <button data-answer="diverse and spicy (Kapha)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (C) Diverse, spicy, and stimulating
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <!-- Quiz Step 2 (Question 2) -->
+                    <div id="quiz-step-2" class="hidden">
+                        <p id="quiz-question-2" class="text-2xl font-semibold text-green-800 mb-8"></p>
+                        <div class="space-y-4">
+                            <button data-answer="thin and quick (Vata)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (A) thin, quick-moving, and often cold
+                            </button>
+                            <button data-answer="strong and focused (Pitta)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (B) strong, focused, and prone to heat
+                            </button>
+                            <button data-answer="large and steady (Kapha)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (C) large, steady, and often calm
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <!-- Quiz Step 3 (Question 3) -->
+                    <div id="quiz-step-3" class="hidden">
+                        <p id="quiz-question-3" class="text-2xl font-semibold text-green-800 mb-8"></p>
+                        <div class="space-y-4">
+                            <button data-answer="light and interrupted (Vata)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (A) light, often interrupted, and sometimes anxious
+                            </button>
+                            <button data-answer="deep and moderate (Pitta)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (B) deep, moderate, and easily managed
+                            </button>
+                            <button data-answer="long and heavy (Kapha)" class="quiz-answer-btn w-full bg-green-500 text-white p-4 rounded-xl font-bold hover:bg-green-600 shadow-md">
+                                (C) long, heavy, and sometimes slow to start
+                            </button>
+                        </div>
+                    </div>
+                   
+                    <!-- Quiz Results -->
+                    <div id="quiz-result" class="hidden text-left p-6 bg-white rounded-xl shadow-xl border border-green-200 mt-8">
+                        <!-- Dynamic content inserted by generateQuizRecommendation function -->
+                    </div>
+
+                </div>
+
+            </div>
+        </div>
+    </div>
+
+
+                    
+
+
+    <div id="app-container" class="max-w-7xl mx-auto p-4 md:p-8 space-y-12">
+        
+        <!-- Header: Top Navigation with Help Me Button and NEW Resources Button (NOW CENTERED) -->
+        <header class="flex justify-center items-center py-4 px-2 md:px-0 border-b border-green-200">
+            <!-- The button container is centered within the header using justify-center -->
+            <div class="flex flex-wrap justify-center space-x-2 sm:space-x-4">
+                
+                <!-- SHOP AND BUY LINK - UPDATED -->
+                <a href="https://www.patanjaliayurved.net/category/body-care/25" target="_blank" class="btn-primary bg-yellow-500 text-white p-3 rounded-lg font-semibold shadow-md text-sm sm:text-base flex items-center justify-center">
+                    🛒 Shop and Buy
+                </a>
+                
+                <button onclick="showInteractiveModal('chatbot', 'Patanjali Chatbot')" class="btn-primary bg-green-600 text-white p-3 rounded-lg font-semibold shadow-md text-sm sm:text-base">
+                    💬 Chatbot
+                </button>
+                <button onclick="showInteractiveModal('expert', 'Expert Advice Chat')" class="btn-primary bg-indigo-600 text-white p-3 rounded-lg font-semibold shadow-md text-sm sm:text-base">
+                    👨‍⚕️ Expert Advice
+                </button>
+                <button onclick="showInteractiveModal('quiz', 'Ayurvedic Wellness Quiz')" class="btn-primary bg-orange-500 text-white p-3 rounded-lg font-semibold shadow-md text-sm sm:text-base">
+                    ❓ Wellness Quiz
+                </button>
+                
+                <!-- Resources Button -->
+                <button onclick="showSimpleModal('Learning Resources', 'Access Patanjali articles, e-books, and educational videos on yoga and Ayurveda.')" class="btn-primary bg-purple-600 text-white p-3 rounded-lg font-semibold shadow-md text-sm sm:text-base">
+                    📚 Resources
+                </button>
+
+                <!-- Help Me Button -->
+                <button onclick="showSimpleModal('Help & Support', 'You can find FAQs, contact information, and detailed guides here.')" class="btn-primary bg-blue-500 text-white p-3 rounded-lg font-semibold shadow-md text-sm sm:text-base">
+                    ❓ Help Me
+                </button>
+            </div>
+        </header>
+
+        <!-- Hero Section: Logo and Title -->
+        <section id="hero" class="text-center pt-8 pb-12">
+            <!-- Green Lotus Logo (Inline SVG) -->
+            <svg class="mx-auto h-20 w-20 text-green-500 mb-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <!-- Simple Lotus Design based on reference description -->
+                <path d="M12 2C9.5 7 8 10 8 14c0 2.8 1.5 5 4 5s4-2.2 4-5c0-4-1.5-7-4-12z" fill="#4CAF50" stroke="#388E3C"/>
+                <path d="M12 2v20" stroke="#388E3C"/>
+                <path d="M4 14h16" stroke="#388E3C"/>
+                <path d="M10 20c-3 0-5.5-2 6.5-5.5" stroke="#4CAF50" fill="none"/>
+                <path d="M14 20c3 0 5.5-2 6.5-5.5" stroke="#4CAF50" fill="none"/>
+            </svg>
+            <h1 class="patanjali-logo-text uppercase">
+                Patanjali
+            </h1>
+            <p class="text-xl text-gray-600 mt-2">The Path to Natural Wellness</p>
+        </section>
+
+        <!-- Task Bar: Consolidated Icons -->
+        <section id="taskbar" class="flex justify-around bg-white p-4 rounded-xl shadow-xl border border-green-100">
+            <div class="text-center interactive-icon">
+                <span class="text-3xl">👥</span>
+                <p class="text-sm font-medium text-gray-700 mt-1">Community Feed</p>
+            </div>
+            
+            <!-- Updated Video Upload to "Create Video" with larger Plus Sign -->
+            <div class="text-center interactive-icon group transform transition duration-300 hover:scale-105" onclick="showSimpleModal('Feature Unavailable', 'Video creation is currently being integrated. Please check back soon!')">
+                <!-- Increased size from text-3xl to text-5xl for greater visual prominence -->
+                <span class="text-5xl inline-block taskbar-plus-icon font-extralight text-green-700 leading-none">+</span>
+                <p class="text-sm font-medium text-gray-700 mt-1">Create Video</p>
+            </div>
+
+            <div class="text-center interactive-icon" onclick="showSimpleModal('Feature Unavailable', 'Live Sessions are scheduled every Friday at 7 PM IST. Stay tuned!')">
+                <span class="text-3xl">🔴</span>
+                <p class="text-sm font-medium text-gray-700 mt-1">Live Sessions</p>
+            </div>
+            <div class="text-center interactive-icon cursor-default">
+                <span class="text-3xl">🌿</span>
+                <p class="text-sm font-medium text-gray-700 mt-1">Ayurveda Library</p>
+            </div>
+        </section>
+
+        <!-- Product Carousel Track (Landscape Sliding Bar) -->
+        <section id="carousel" class="mt-12">
+            <h2 class="text-2xl font-bold text-green-700 mb-4">Our Bestselling Products</h2>
+            <div class="carousel-container relative">
+                
+                <div id="carousel-track" class="w-full">
+                    <!-- Carousel Items (w-80 for standard width) - Using hardcoded images from prompt -->
+                    
+                    <!-- 1. Patanjali Shampoo + Conditioner -->
+                    <div class="carousel-item w-80 bg-white rounded-xl shadow-lg overflow-hidden border border-green-100">
+                        <img src="WhatsApp Image 2025-10-03 at 23.32.09_771fce40.jpg" onerror="this.onerror=null;this.src='https://placehold.co/400x250/E8F5E9/388E3C?text=Shampoo+and+Conditioner';" alt="Shampoo and Conditioner" class="w-full h-48 object-cover">
+                        <div class="p-4">
+                            <h3 class="font-bold text-lg text-green-800">Shampoo + Conditioner</h3>
+                            <p class="text-sm text-gray-600">2-in-1 Ayurvedic formula for strong and smooth hair.</p>
+                            <button class="mt-3 w-full bg-yellow-500 text-white py-2 rounded-lg font-medium hover:bg-yellow-600">View Product</button>
+                        </div>
+                    </div>
+                    
+                    <!-- 2. Herbal Shampoo Bar -->
+                    <div class="carousel-item w-80 bg-white rounded-xl shadow-lg overflow-hidden border border-green-100">
+                        <img src="WhatsApp Image 2025-10-03 at 23.32.08_e598b2ba.jpg" onerror="this.onerror=null;this.src='https://placehold.co/400x250/E8F5E9/388E3C?text=Herbal+Shampoo+Bar';" alt="Herbal Shampoo Bar" class="w-full h-48 object-cover">
+                        <div class="p-4">
+                            <h3 class="font-bold text-lg text-green-800">Herbal Soap Bar</h3>
+                            <p class="text-sm text-gray-600">Zero-waste, natural cleansing bar with essential herbs.</p>
+                            <button class="mt-3 w-full bg-yellow-500 text-white py-2 rounded-lg font-medium hover:bg-yellow-600">View Product</button>
+                        </div>
+                    </div>
+                    
+                    <!-- 3. Honey -->
+                    <div class="carousel-item w-80 bg-white rounded-xl shadow-lg overflow-hidden border border-green-100">
+                        <img src="WhatsApp Image 2025-10-03 at 23.32.08_cca87a02.jpg" onerror="this.onerror=null;this.src='https://placehold.co/400x250/E8F5E9/388E3C?text=Patanjali+Honey';" alt="Patanjali Honey" class="w-full h-48 object-cover">
+                        <div class="p-4">
+                            <h3 class="font-bold text-lg text-green-800">Patanjali Honey</h3>
+                            <p class="text-sm text-gray-600">Pure, natural sweetness, a great immunity booster.</p>
+                            <button class="mt-3 w-full bg-yellow-500 text-white py-2 rounded-lg font-medium hover:bg-yellow-600">View Product</button>
+                        </div>
+                    </div>
+                    
+                    <!-- 4. Ghee -->
+                    <div class="carousel-item w-80 bg-white rounded-xl shadow-lg overflow-hidden border border-green-100">
+                        <img src="WhatsApp Image 2025-10-03 at 23.32.09_aaa8a3c2.jpg" onerror="this.onerror=null;this.src='https://placehold.co/400x250/E8F5E9/388E3C?text=Patanjali+Ghee';" alt="Patanjali Ghee" class="w-full h-48 object-cover">
+                        <div class="p-4">
+                            <h3 class="font-bold text-lg text-green-800">Cow's Ghee (Desi)</h3>
+                            <p class="text-sm text-gray-600">Clarified butter, excellent for digestion and cooking.</p>
+                            <button class="mt-3 w-full bg-yellow-500 text-white py-2 rounded-lg font-medium hover:bg-yellow-600">View Product</button>
+                        </div>
+                    </div>
+                    
+                    <!-- 5. Spices -->
+                    <div class="carousel-item w-80 bg-white rounded-xl shadow-lg overflow-hidden border border-green-100">
+                        <img src="WhatsApp Image 2025-10-03 at 23.32.09_fcad8275.jpg" onerror="this.onerror=null;this.src='https://placehold.co/400x250/E8F5E9/388E3C?text=Ayurvedic+Spices+Set';" alt="Ayurvedic Spices" class="w-full h-48 object-cover">
+                        <div class="p-4">
+                            <h3 class="font-bold text-lg text-green-800">Ayurvedic Spices</h3>
+                            <p class="text-sm text-gray-600">Essential spices for wholesome and balanced meals.</p>
+                            <button class="mt-3 w-full bg-yellow-500 text-white py-2 rounded-lg font-medium hover:bg-yellow-600">View Product</button>
+                        </div>
+                    </div>
+
+                </div>
+
+                <!-- Carousel Controls -->
+                <button id="carousel-prev" class="absolute top-1/2 left-0 transform -translate-y-1/2 bg-white/70 p-3 rounded-full shadow-lg z-10 text-green-600 hover:bg-white transition-opacity">
+                    &#10094; <!-- Left Arrow -->
+                </button>
+                <button id="carousel-next" class="absolute top-1/2 right-0 transform -translate-y-1/2 bg-white/70 p-3 rounded-full shadow-lg z-10 text-green-600 hover:bg-white">
+                    &#10095; <!-- Right Arrow -->
+                </button>
+            </div>
+        </section>
+
+        <!-- Modular Sections Grid -->
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-8 mt-12">
+            
+            <!-- Information Panel (Article CTA) -->
+            <section id="info-panel" class="lg:col-span-2 bg-white p-6 rounded-xl shadow-xl border border-green-100">
+                <h2 class="text-2xl font-bold text-green-700 mb-4 flex items-center">
+                    📰 Daily Wellness Insight
+                </h2>
+                <div class="bg-green-50 p-4 rounded-lg border border-green-200">
+                    <p class="text-lg font-semibold text-green-800 mb-3">The Power of Turmeric (Haldi)</p>
+                    <p class="text-gray-700 mb-4">Turmeric is an ancient remedy that supports immune function, aids digestion, and possesses strong anti-inflammatory properties. Patanjali's Haldi Powder is sourced from the best farms...</p>
+                    <button onclick="showArticleModal()" class="btn-primary bg-yellow-500 text-white p-3 rounded-lg font-semibold w-full">
+                        Read Full Article
+                    </button>
+                </div>
+            </section>
+            
+            <!-- Fitness Tracker -->
+            <section id="fitness-tracker" class="bg-white p-6 rounded-xl shadow-xl border border-green-100">
+                <h2 class="text-2xl font-bold text-green-700 mb-4 flex items-center">
+                    🏃 Fitness Tracker
+                </h2>
+                <div class="space-y-4">
+                    <div class="flex justify-between items-center bg-green-100 p-3 rounded-lg">
+                        <span class="text-gray-700 font-medium">Steps Today:</span>
+                        <span class="text-green-800 text-xl font-bold">1,521</span>
+                    </div>
+                    <div class="flex justify-between items-center bg-yellow-100 p-3 rounded-lg">
+                        <span class="text-gray-700 font-medium">Calories Burned:</span>
+                        <span class="text-yellow-800 text-xl font-bold">150 kcal</span>
+                    </div>
+                    <div class="flex justify-between items-center bg-blue-100 p-3 rounded-lg">
+                        <span class="text-gray-700 font-medium">Active Minutes:</span>
+                        <span class="text-blue-800 text-xl font-bold">65 mins</span>
+                    </div>
+                    <button class="mt-3 w-full bg-green-600 text-white py-2 rounded-lg font-medium hover:bg-green-700">View Dashboard</button>
+                </div>
+            </section>
+        </div>
+
+        <!-- Community Feed (Firestore Integrated) -->
+        <section id="community-feed" class="mt-12">
+            <h2 class="text-2xl font-bold text-green-700 mb-4">Community Sharing</h2>
+            
+            <!-- Post Creation Form -->
+            <form id="post-form" class="bg-green-50 p-6 rounded-xl shadow-md mb-6 border border-green-200">
+                <textarea id="post-input" rows="3" class="w-full p-3 rounded-lg border border-gray-300 focus:ring-green-500 focus:border-green-500 resize-none" placeholder="Share your wellness tips, success stories, or ask a question..."></textarea>
+                <div class="flex justify-between items-center mt-3">
+                    <div class="text-sm text-gray-500 space-x-3">
+                        <span class="interactive-icon cursor-default">🖼️ Image</span>
+                        <span class="interactive-icon cursor-default">📹 Video</span>
+                        <span class="interactive-icon cursor-default">📡 Live</span>
+                    </div>
+                    <button type="submit" class="btn-primary bg-green-600 text-white py-2 px-6 rounded-lg font-semibold hover:bg-green-700">
+                        Post to Feed
+                    </button>
+                </div>
+            </form>
+            
+            <!-- Posts Display Area -->
+            <div id="community-posts" class="space-y-4">
+                <p class="text-center text-gray-500 py-4">Loading community posts...</p>
+            </div>
+        </section>
+
+        <!-- Footer -->
+        <footer class="text-center py-6 text-gray-500 text-sm border-t border-gray-200 mt-12">
+            &copy; 2025 Patanjali Wellness Hub. All Rights Reserved.
+        </footer>
+
+    </div>
+</body>
+</html>
